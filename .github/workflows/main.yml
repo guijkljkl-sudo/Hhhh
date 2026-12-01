@@ -1,0 +1,271 @@
+name: RDP
+
+on:
+  workflow_dispatch:
+    inputs:
+      use_authkey:
+        description: 'Usar chave TAILSCALE_AUTH_KEY (sem link de login)'
+        type: boolean
+        default: false
+
+jobs:
+  secure-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 360   # limite maximo de um runner hospedado do GitHub
+
+    steps:
+      - name: Configure Gaming Performance
+        run: |
+          $ErrorActionPreference = 'Continue'
+
+          # Plano de energia: Desempenho Maximo (com fallback para Alto Desempenho)
+          powercfg -duplicatescheme e9a42b02-d5df-448d-aa00-03f14749eb61 2>$null | Out-Null
+          powercfg -setactive e9a42b02-d5df-448d-aa00-03f14749eb61 2>$null
+          if ($LASTEXITCODE -ne 0) { powercfg -setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c 2>$null }
+          powercfg -change -standby-timeout-ac 0
+          powercfg -change -monitor-timeout-ac 0
+          powercfg -hibernate off
+          $global:LASTEXITCODE = 0
+
+          # Audio (necessario para jogos em Windows Server)
+          Set-Service -Name Audiosrv -StartupType Automatic -ErrorAction SilentlyContinue
+          Start-Service -Name Audiosrv -ErrorAction SilentlyContinue
+
+          # Game Mode ligado, Game DVR desligado
+          New-Item -Path 'HKCU:\Software\Microsoft\GameBar' -Force | Out-Null
+          Set-ItemProperty -Path 'HKCU:\Software\Microsoft\GameBar' -Name "AutoGameModeEnabled" -Value 1 -Type DWord -Force
+          New-Item -Path 'HKCU:\System\GameConfigStore' -Force | Out-Null
+          Set-ItemProperty -Path 'HKCU:\System\GameConfigStore' -Name "GameDVR_Enabled" -Value 0 -Type DWord -Force
+
+          # Prioridade de CPU/GPU para jogos
+          $games = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games'
+          New-Item -Path $games -Force | Out-Null
+          Set-ItemProperty -Path $games -Name "GPU Priority" -Value 8 -Type DWord -Force
+          Set-ItemProperty -Path $games -Name "Priority" -Value 6 -Type DWord -Force
+          Set-ItemProperty -Path $games -Name "Scheduling Category" -Value "High" -Type String -Force
+          Set-ItemProperty -Path $games -Name "SFIO Priority" -Value "High" -Type String -Force
+
+          # Mouse sem aceleracao
+          Set-ItemProperty -Path 'HKCU:\Control Panel\Mouse' -Name "MouseSpeed" -Value "0" -Force
+          Set-ItemProperty -Path 'HKCU:\Control Panel\Mouse' -Name "MouseThreshold1" -Value "0" -Force
+          Set-ItemProperty -Path 'HKCU:\Control Panel\Mouse' -Name "MouseThreshold2" -Value "0" -Force
+
+          Write-Host "GPU detectada:"
+          Get-CimInstance Win32_VideoController | Select-Object Name, DriverVersion | Format-Table -AutoSize
+          exit 0
+
+      - name: Simulate Random Hardware
+        run: |
+          $ErrorActionPreference = 'Continue'
+
+          $GPUs = @("RTX 5060 Ti", "RTX 5090", "RTX 4080")
+          $CPUs = @("AMD Ryzen 5 5500GT", "AMD Ryzen 9 9950X3D", "Intel Core i9")
+          $RAMs = @("1 TB DDR5", "1.5 TB DDR5", "2 TB DDR5")
+
+          $GPU = "NVIDIA GeForce " + (Get-Random -InputObject $GPUs)
+          $CPU = Get-Random -InputObject $CPUs
+          $RAM = Get-Random -InputObject $RAMs
+
+          # Nome da CPU no registro (o que o Windows mostra)
+          try {
+              Get-ChildItem 'HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor' | ForEach-Object {
+                  Set-ItemProperty -Path $_.PSPath -Name "ProcessorNameString" -Value $CPU -Force
+              }
+          } catch { Write-Host "Nao foi possivel alterar o nome da CPU: $_" }
+
+          # Nome da GPU no registro (adaptador de video)
+          try {
+              $class = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
+              Get-ChildItem $class -ErrorAction SilentlyContinue |
+                  Where-Object { $_.PSChildName -match '^\d{4}$' } |
+                  ForEach-Object {
+                      Set-ItemProperty -Path $_.PSPath -Name "DriverDesc" -Value $GPU -Force -ErrorAction SilentlyContinue
+                  }
+          } catch { Write-Host "Nao foi possivel alterar o nome da GPU: $_" }
+
+          # Guarda para mostrar no final e deixa um arquivo na area de trabalho
+          echo "SIM_GPU=$GPU" >> $env:GITHUB_ENV
+          echo "SIM_CPU=$CPU" >> $env:GITHUB_ENV
+          echo "SIM_RAM=$RAM" >> $env:GITHUB_ENV
+          "GPU: $GPU`nCPU: $CPU`nRAM: $RAM" | Out-File "$env:PUBLIC\Desktop\hardware-simulado.txt" -Encoding utf8
+
+          Write-Host "GPU simulada: $GPU"
+          Write-Host "CPU simulada: $CPU"
+          Write-Host "RAM simulada: $RAM"
+          $global:LASTEXITCODE = 0
+          exit 0
+
+      - name: Configure Core RDP Settings
+        run: |
+          # Enable Remote Desktop and disable Network Level Authentication (if needed)
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+                             -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                             -Name "UserAuthentication" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                             -Name "SecurityLayer" -Value 0 -Force
+
+          # RDP a 60 FPS, com GPU e video H.264/AVC 444 quando disponivel
+          $ts = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+          New-Item -Path $ts -Force | Out-Null
+          Set-ItemProperty -Path $ts -Name "bEnumerateHWBeforeSW" -Value 1 -Type DWord -Force
+          Set-ItemProperty -Path $ts -Name "fEnableVirtualizedGraphics" -Value 1 -Type DWord -Force
+          Set-ItemProperty -Path $ts -Name "AVC444ModePreferred" -Value 1 -Type DWord -Force
+          Set-ItemProperty -Path $ts -Name "AVCHardwareEncodePreferred" -Value 1 -Type DWord -Force
+          Set-ItemProperty -Path $ts -Name "VisualExperiencePolicy" -Value 1 -Type DWord -Force
+          Set-ItemProperty -Path $ts -Name "fClientDisableUDP" -Value 0 -Type DWord -Force
+          Set-ItemProperty -Path $ts -Name "MaxDisconnectionTime" -Value 0 -Type DWord -Force
+          Set-ItemProperty -Path $ts -Name "MaxIdleTime" -Value 0 -Type DWord -Force
+          Set-ItemProperty -Path $ts -Name "fResetBroken" -Value 0 -Type DWord -Force
+          Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations' `
+                           -Name "DWMFRAMEINTERVAL" -Value 15 -Type DWord -Force
+
+          # Remove any existing rule with the same name to avoid duplication
+          netsh advfirewall firewall delete rule name="RDP-Tailscale" 2>$null | Out-Null
+          netsh advfirewall firewall delete rule name="RDP-Tailscale-UDP" 2>$null | Out-Null
+
+          # Allow incoming connections on port 3389 (TCP e UDP)
+          netsh advfirewall firewall add rule name="RDP-Tailscale" `
+            dir=in action=allow protocol=TCP localport=3389
+          netsh advfirewall firewall add rule name="RDP-Tailscale-UDP" `
+            dir=in action=allow protocol=UDP localport=3389
+
+          # Restart the Remote Desktop service to ensure changes take effect
+          Restart-Service -Name TermService -Force
+          $global:LASTEXITCODE = 0
+          exit 0
+
+      - name: Create RDP User with Secure Password
+        run: |
+          Add-Type -AssemblyName System.Security
+          $charSet = @{
+              Upper   = [char[]](65..90)      # A-Z
+              Lower   = [char[]](97..122)     # a-z
+              Number  = [char[]](48..57)      # 0-9
+              Special = ([char[]](33..47) + [char[]](58..64) +
+                         [char[]](91..96) + [char[]](123..126)) # Special characters
+          }
+          $rawPassword = @()
+          $rawPassword += $charSet.Upper | Get-Random -Count 4
+          $rawPassword += $charSet.Lower | Get-Random -Count 4
+          $rawPassword += $charSet.Number | Get-Random -Count 4
+          $rawPassword += $charSet.Special | Get-Random -Count 4
+          $password = -join ($rawPassword | Sort-Object { Get-Random })
+          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+
+          if (Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue) {
+              Set-LocalUser -Name "RDP" -Password $securePass
+          } else {
+              New-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires
+              Add-LocalGroupMember -Group "Administrators" -Member "RDP"
+              Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP"
+          }
+
+          echo "RDP_CREDS=User: RDP | Password: $password" >> $env:GITHUB_ENV
+
+          if (-not (Get-LocalUser -Name "RDP")) {
+              Write-Error "User creation failed"
+              exit 1
+          }
+
+      - name: Install Tailscale
+        run: |
+          if (-not (Test-Path "$env:ProgramFiles\Tailscale\tailscale.exe")) {
+              $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+              $installerPath = "$env:TEMP\tailscale.msi"
+
+              Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+              Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+              Remove-Item $installerPath -Force
+          }
+
+      - name: Establish Tailscale Connection
+        env:
+          TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+        run: |
+          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          $hostname = "gh-runner-$env:GITHUB_RUN_ID"
+
+          Start-Service -Name "Tailscale" -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 3
+
+          if (-not [string]::IsNullOrWhiteSpace($env:TS_AUTHKEY) -and '${{ inputs.use_authkey }}' -eq 'true') {
+              # Modo 1: chave de autenticacao (sem link) - so se marcar use_authkey ao rodar
+              & $ts up --authkey=$env:TS_AUTHKEY --hostname=$hostname
+          } else {
+              # Modo 2 (padrao): mostra o LINK para voce entrar na sua conta Tailscale
+              $out = "$env:TEMP\ts-login-out.txt"
+              $err = "$env:TEMP\ts-login-err.txt"
+              Start-Process -FilePath $ts -ArgumentList "up", "--hostname=$hostname" `
+                  -RedirectStandardOutput $out -RedirectStandardError $err -WindowStyle Hidden
+
+              $shown = $false
+              for ($i = 0; $i -lt 120; $i++) {
+                  $text = ""
+                  foreach ($f in @($out, $err)) {
+                      if (Test-Path $f) { $text += (Get-Content $f -Raw -ErrorAction SilentlyContinue) }
+                  }
+                  if (-not $shown -and $text -match '(https://login\.tailscale\.com/\S+)') {
+                      Write-Host "`n=================================================="
+                      Write-Host " ABRA ESTE LINK E ENTRE NA SUA CONTA TAILSCALE:"
+                      Write-Host " $($Matches[1])"
+                      Write-Host "==================================================`n"
+                      $shown = $true
+                  }
+                  try {
+                      $state = (& $ts status --json | ConvertFrom-Json).BackendState
+                      if ($state -eq "Running") { break }
+                  } catch {}
+                  Start-Sleep -Seconds 5
+              }
+          }
+
+          # Wait for Tailscale to assign an IP
+          $tsIP = $null
+          $retries = 0
+          while (-not $tsIP -and $retries -lt 10) {
+              $tsIP = (& $ts ip -4 2>$null | Select-Object -First 1)
+              if ($tsIP) { $tsIP = $tsIP.Trim() }
+              if (-not $tsIP) { Start-Sleep -Seconds 5 }
+              $retries++
+          }
+
+          if (-not $tsIP) {
+              Write-Error "Tailscale IP not assigned. Exiting."
+              exit 1
+          }
+          echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+
+      - name: Verify RDP Accessibility
+        run: |
+          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
+
+          $ok = $false
+          foreach ($target in @($env:TAILSCALE_IP, "127.0.0.1")) {
+              for ($i = 0; $i -lt 3 -and -not $ok; $i++) {
+                  $testResult = Test-NetConnection -ComputerName $target -Port 3389 -WarningAction SilentlyContinue
+                  if ($testResult.TcpTestSucceeded) { $ok = $true; Write-Host "RDP respondendo em $target" }
+                  else { Start-Sleep -Seconds 3 }
+              }
+              if ($ok) { break }
+          }
+          if (-not $ok) {
+              Write-Error "TCP connection to RDP port 3389 failed"
+              exit 1
+          }
+          Write-Host "TCP connectivity successful!"
+
+      - name: Maintain Connection
+        run: |
+          Write-Host "`n=== RDP ACCESS ==="
+          Write-Host "Address: $env:TAILSCALE_IP"
+          Write-Host "Username: RDP"
+          Write-Host "Password: $(echo $env:RDP_CREDS)"
+          Write-Host "GPU: $env:SIM_GPU | CPU: $env:SIM_CPU | RAM: $env:SIM_RAM"
+          Write-Host "==================`n"
+
+          # Keep runner active indefinitely (or until manually cancelled)
+          while ($true) {
+              Write-Host "[$(Get-Date)] RDP Active - Use Ctrl+C in workflow to terminate"
+              Start-Sleep -Seconds 30
+          }
